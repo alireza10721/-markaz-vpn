@@ -1,255 +1,40 @@
 
-/**
- * MarkazKar BiSim relay.
- * Android clients connect through the WireGuard tunnel.
- */
-'use strict';
+مرکز کار نسخه 2.8.1
+راهنمای جایگزینی پروژه و ساخت APK
 
-const http = require('http');
-const { WebSocketServer, WebSocket } = require('ws');
+1- فایل زیر را در ریشه مخزن GitHub قرار بده:
 
-const PORT = Number(process.env.PORT || 8787);
-const MAX_MESSAGE = 96 * 1024;
-const clients = new Map();
+MarkazKar_v2.8_BiSim_Tunnel_REPAIRED.zip
 
-const server = http.createServer((_req, res) => {
-  res.writeHead(200, {
-    'Content-Type': 'text/plain; charset=utf-8'
-  });
-  res.end('MarkazKar BiSim Relay OK\n');
-});
+2- فایل ZIP قبلی را حذف کن:
 
-const wss = new WebSocketServer({
-  server,
-  maxPayload: MAX_MESSAGE
-});
+MarkazKar_v2.8_BiSim_Tunnel.zip
 
-function send(ws, obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));
-  }
-}
+هر دو ZIP نباید هم‌زمان در ریشه مخزن باشند.
 
-function validId(id) {
-  return typeof id === 'string' &&
-    /^MK-[A-Z0-9]{6,12}$/.test(id);
-}
+3- نام فایل جدید را به این نام تغییر بده:
 
-function peersMessage() {
-  const list = [...clients.entries()].map(([id, c]) => ({
-    id,
-    name: c.name
-  }));
+MarkazKar_v2.8_BiSim_Tunnel.zip
 
-  for (const c of clients.values()) {
-    send(c.ws, { type: 'peers', list });
-  }
-}
+4- تغییرات را Commit کن.
 
-function removeClient(id, ws) {
-  const current = clients.get(id);
+5- فایل Workflow موجود در مسیر زیر اجرا می‌شود:
 
-  if (!current || current.ws !== ws) return;
+.github/workflows/android.yml
 
-  clients.delete(id);
+6- وارد بخش Actions شو و منتظر پایان Build بمان.
 
-  for (const c of clients.values()) {
-    send(c.ws, { type: 'peer_offline', id });
-  }
+7- اگر Build موفق بود، فایل APK را از قسمت Artifacts دانلود کن.
 
-  peersMessage();
-}
+اصلاحات نسخه 2.8.1:
 
-wss.on('connection', (ws) => {
-  let sessionId = null;
+- اضافه شدن 8 سایت جدید به فهرست سایت‌ها.
+- ثبت نام کاربری سایت‌ها.
+- خالی ماندن تمام فیلدهای رمز عبور.
+- حفظ سایت‌های قبلی.
+- اصلاح خطای Kotlin در BiSimTab.kt.
+- اصلاح نحوه استفاده از Card و Modifier.
+- حفظ ساختار اتصال WireGuard.
+- حفظ قابلیت اسکن QR تونل.
 
-  ws.on('message', (raw) => {
-    let msg;
-
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      send(ws, { type: 'error', message: 'invalid_json' });
-      return;
-    }
-
-    if (!sessionId) {
-      if (msg.type !== 'register' ||
-          !validId(String(msg.id || ''))) {
-        send(ws, {
-          type: 'error',
-          message: 'register_required'
-        });
-        ws.close(1008, 'register required');
-        return;
-      }
-
-      sessionId = String(msg.id);
-
-      const previous = clients.get(sessionId);
-
-      if (previous && previous.ws !== ws) {
-        previous.ws.close(4001, 'replaced');
-      }
-
-      clients.set(sessionId, {
-        ws,
-        name: sessionId,
-        groups: new Set(['عمومی'])
-      });
-
-      send(ws, {
-        type: 'peers',
-        list: [...clients.entries()].map(([id, c]) => ({
-          id,
-          name: c.name
-        }))
-      });
-
-      for (const [id, c] of clients) {
-        if (id !== sessionId) {
-          send(c.ws, {
-            type: 'peer_online',
-            id: sessionId,
-            name: sessionId
-          });
-        }
-      }
-
-      return;
-    }
-
-    const me = clients.get(sessionId);
-
-    if (!me || me.ws !== ws) {
-      ws.close(1008, 'invalid session');
-      return;
-    }
-
-    switch (msg.type) {
-      case 'join_group': {
-        const group = String(msg.group || '').trim().slice(0, 48);
-        if (group) me.groups.add(group);
-        break;
-      }
-
-      case 'leave_group':
-        me.groups.delete(String(msg.group || ''));
-        break;
-
-      case 'ring': {
-        const to = String(msg.to || '');
-
-        if (!validId(to) || to === sessionId) {
-          send(ws, { type: 'error', message: 'invalid_target' });
-          break;
-        }
-
-        const target = clients.get(to);
-
-        if (target) {
-          send(target.ws, {
-            type: 'ring',
-            from: sessionId,
-            name: sessionId
-          });
-        } else {
-          send(ws, { type: 'error', message: 'peer_offline' });
-        }
-
-        break;
-      }
-
-      case 'ptt_start':
-      case 'ptt_audio':
-      case 'ptt_end': {
-        const to = String(msg.to || '');
-        const group = String(msg.group || '');
-
-        if (!!to === !!group ||
-            (to && (!validId(to) || to === sessionId))) {
-          send(ws, {
-            type: 'error',
-            message: 'exactly_one_target_required'
-          });
-          break;
-        }
-
-        const payload = {
-          type: msg.type,
-          from: sessionId,
-          name: sessionId
-        };
-
-        if (to) {
-          const target = clients.get(to);
-
-          if (!target) {
-            if (msg.type === 'ptt_start') {
-              send(ws, {
-                type: 'error',
-                message: 'peer_offline'
-              });
-            }
-            break;
-          }
-
-          if (msg.type === 'ptt_audio') {
-            send(target.ws, {
-              ...payload,
-              data: String(msg.data || '')
-            });
-          } else {
-            send(target.ws, payload);
-          }
-
-          break;
-        }
-
-        if (!me.groups.has(group)) {
-          send(ws, {
-            type: 'error',
-            message: 'not_joined_to_group'
-          });
-          break;
-        }
-
-        for (const [id, c] of clients) {
-          if (id !== sessionId && c.groups.has(group)) {
-            if (msg.type === 'ptt_audio') {
-              send(c.ws, {
-                ...payload,
-                group,
-                data: String(msg.data || '')
-              });
-            } else {
-              send(c.ws, { ...payload, group });
-            }
-          }
-        }
-
-        break;
-      }
-
-      default:
-        send(ws, {
-          type: 'error',
-          message: 'unknown_message_type'
-        });
-    }
-  });
-
-  ws.on('close', () => {
-    if (sessionId) removeClient(sessionId, ws);
-  });
-
-  ws.on('error', () => {
-    if (sessionId) removeClient(sessionId, ws);
-  });
-});
-
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(
-    `MarkazKar BiSim relay listening on port ${PORT}`
-  );
-});
+نسخه برنامه: 2.8.1
