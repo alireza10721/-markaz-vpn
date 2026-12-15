@@ -1,122 +1,255 @@
 
-name: Build MarkazKar APK
+/**
+ * MarkazKar BiSim relay.
+ * Android clients connect through the WireGuard tunnel.
+ */
+'use strict';
 
-on:
-  workflow_dispatch:
-  push:
-    paths:
-      - '*.zip'
-      - '.github/workflows/android.yml'
+const http = require('http');
+const { WebSocketServer, WebSocket } = require('ws');
 
-permissions:
-  contents: read
+const PORT = Number(process.env.PORT || 8787);
+const MAX_MESSAGE = 96 * 1024;
+const clients = new Map();
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/plain; charset=utf-8'
+  });
+  res.end('MarkazKar BiSim Relay OK\n');
+});
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+const wss = new WebSocketServer({
+  server,
+  maxPayload: MAX_MESSAGE
+});
 
-      - name: Extract Project ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
+function send(ws, obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
 
-          mkdir -p source
+function validId(id) {
+  return typeof id === 'string' &&
+    /^MK-[A-Z0-9]{6,12}$/.test(id);
+}
 
-          ZIP_FILE="$(find . -maxdepth 1 -name '*.zip' -print -quit)"
+function peersMessage() {
+  const list = [...clients.entries()].map(([id, c]) => ({
+    id,
+    name: c.name
+  }));
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: ZIP not found"
-            exit 1
-          fi
+  for (const c of clients.values()) {
+    send(c.ws, { type: 'peers', list });
+  }
+}
 
-          unzip -q -o "$ZIP_FILE" -d source
+function removeClient(id, ws) {
+  const current = clients.get(id);
 
-          SETTINGS_FILE="$(find source -name settings.gradle.kts -print -quit)"
+  if (!current || current.ws !== ws) return;
 
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: settings.gradle.kts missing"
-            exit 1
-          fi
+  clients.delete(id);
 
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+  for (const c of clients.values()) {
+    send(c.ws, { type: 'peer_offline', id });
+  }
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+  peersMessage();
+}
 
-          echo "Project: $PROJECT_DIR"
+wss.on('connection', (ws) => {
+  let sessionId = null;
 
-      - name: Setup Java
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
+  ws.on('message', (raw) => {
+    let msg;
 
-      - name: Configure Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      send(ws, { type: 'error', message: 'invalid_json' });
+      return;
+    }
 
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+    if (!sessionId) {
+      if (msg.type !== 'register' ||
+          !validId(String(msg.id || ''))) {
+        send(ws, {
+          type: 'error',
+          message: 'register_required'
+        });
+        ws.close(1008, 'register required');
+        return;
+      }
 
-          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+      sessionId = String(msg.id);
 
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found"
-            find "$SDK/cmdline-tools" -name sdkmanager -print || true
-            exit 1
-          fi
+      const previous = clients.get(sessionId);
 
-          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+      if (previous && previous.ws !== ws) {
+        previous.ws.close(4001, 'replaced');
+      }
 
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
+      clients.set(sessionId, {
+        ws,
+        name: sessionId,
+        groups: new Set(['عمومی'])
+      });
 
-          "$SDKMANAGER" --sdk_root="$SDK" \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+      send(ws, {
+        type: 'peers',
+        list: [...clients.entries()].map(([id, c]) => ({
+          id,
+          name: c.name
+        }))
+      });
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
+      for (const [id, c] of clients) {
+        if (id !== sessionId) {
+          send(c.ws, {
+            type: 'peer_online',
+            id: sessionId,
+            name: sessionId
+          });
+        }
+      }
 
-      - name: Verify Project
-        shell: bash
-        run: |
-          set -euo pipefail
+      return;
+    }
 
-          test -f "$PROJECT_DIR/settings.gradle.kts"
-          test -f "$PROJECT_DIR/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
+    const me = clients.get(sessionId);
 
-          echo "Project structure OK"
+    if (!me || me.ws !== ws) {
+      ws.close(1008, 'invalid session');
+      return;
+    }
 
-      - name: Build APK
-        run: |
-          gradle --no-daemon \
-            -p "$PROJECT_DIR" \
-            assembleDebug
+    switch (msg.type) {
+      case 'join_group': {
+        const group = String(msg.group || '').trim().slice(0, 48);
+        if (group) me.groups.add(group);
+        break;
+      }
 
-      - name: Verify APK
-        shell: bash
-        run: |
-          set -euo pipefail
+      case 'leave_group':
+        me.groups.delete(String(msg.group || ''));
+        break;
 
-          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+      case 'ring': {
+        const to = String(msg.to || '');
 
-          test -s "$APK"
+        if (!validId(to) || to === sessionId) {
+          send(ws, { type: 'error', message: 'invalid_target' });
+          break;
+        }
 
-          ls -lh "$APK"
+        const target = clients.get(to);
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: MarkazKar-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
+        if (target) {
+          send(target.ws, {
+            type: 'ring',
+            from: sessionId,
+            name: sessionId
+          });
+        } else {
+          send(ws, { type: 'error', message: 'peer_offline' });
+        }
+
+        break;
+      }
+
+      case 'ptt_start':
+      case 'ptt_audio':
+      case 'ptt_end': {
+        const to = String(msg.to || '');
+        const group = String(msg.group || '');
+
+        if (!!to === !!group ||
+            (to && (!validId(to) || to === sessionId))) {
+          send(ws, {
+            type: 'error',
+            message: 'exactly_one_target_required'
+          });
+          break;
+        }
+
+        const payload = {
+          type: msg.type,
+          from: sessionId,
+          name: sessionId
+        };
+
+        if (to) {
+          const target = clients.get(to);
+
+          if (!target) {
+            if (msg.type === 'ptt_start') {
+              send(ws, {
+                type: 'error',
+                message: 'peer_offline'
+              });
+            }
+            break;
+          }
+
+          if (msg.type === 'ptt_audio') {
+            send(target.ws, {
+              ...payload,
+              data: String(msg.data || '')
+            });
+          } else {
+            send(target.ws, payload);
+          }
+
+          break;
+        }
+
+        if (!me.groups.has(group)) {
+          send(ws, {
+            type: 'error',
+            message: 'not_joined_to_group'
+          });
+          break;
+        }
+
+        for (const [id, c] of clients) {
+          if (id !== sessionId && c.groups.has(group)) {
+            if (msg.type === 'ptt_audio') {
+              send(c.ws, {
+                ...payload,
+                group,
+                data: String(msg.data || '')
+              });
+            } else {
+              send(c.ws, { ...payload, group });
+            }
+          }
+        }
+
+        break;
+      }
+
+      default:
+        send(ws, {
+          type: 'error',
+          message: 'unknown_message_type'
+        });
+    }
+  });
+
+  ws.on('close', () => {
+    if (sessionId) removeClient(sessionId, ws);
+  });
+
+  ws.on('error', () => {
+    if (sessionId) removeClient(sessionId, ws);
+  });
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(
+    `MarkazKar BiSim relay listening on port ${PORT}`
+  );
+});
