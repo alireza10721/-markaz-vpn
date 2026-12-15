@@ -1,40 +1,63 @@
 
-مرکز کار نسخه 2.8.1
-راهنمای جایگزینی پروژه و ساخت APK
+name: Build MarkazKar APK
 
-1- فایل زیر را در ریشه مخزن GitHub قرار بده:
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/android.yml'
 
-MarkazKar_v2.8_BiSim_Tunnel_REPAIRED.zip
+permissions:
+  contents: read
 
-2- فایل ZIP قبلی را حذف کن:
+jobs:
+  build:
+    runs-on: ubuntu-latest
 
-MarkazKar_v2.8_BiSim_Tunnel.zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-هر دو ZIP نباید هم‌زمان در ریشه مخزن باشند.
+      - name: Extract project
+        run: |
+          mkdir -p source
+          ZIP_FILE=$(find . -maxdepth 1 -name '*.zip' | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "Project ZIP not found"
+            exit 1
+          fi
+          unzip -q "$ZIP_FILE" -d source
+          PROJECT_DIR=$(dirname "$(find source -name settings.gradle.kts | head -n 1)")
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "Gradle project not found"
+            exit 1
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-3- نام فایل جدید را به این نام تغییر بده:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
-MarkazKar_v2.8_BiSim_Tunnel.zip
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
 
-4- تغییرات را Commit کن.
+      - name: Install SDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-5- فایل Workflow موجود در مسیر زیر اجرا می‌شود:
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-.github/workflows/android.yml
+      - name: Build APK
+        run: gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
 
-6- وارد بخش Actions شو و منتظر پایان Build بمان.
-
-7- اگر Build موفق بود، فایل APK را از قسمت Artifacts دانلود کن.
-
-اصلاحات نسخه 2.8.1:
-
-- اضافه شدن 8 سایت جدید به فهرست سایت‌ها.
-- ثبت نام کاربری سایت‌ها.
-- خالی ماندن تمام فیلدهای رمز عبور.
-- حفظ سایت‌های قبلی.
-- اصلاح خطای Kotlin در BiSimTab.kt.
-- اصلاح نحوه استفاده از Card و Modifier.
-- حفظ ساختار اتصال WireGuard.
-- حفظ قابلیت اسکن QR تونل.
-
-نسخه برنامه: 2.8.1
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarkazKar-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
